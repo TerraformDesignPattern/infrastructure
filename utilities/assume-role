@@ -1,0 +1,102 @@
+#!/bin/bash -ex
+# Assume AWS roles. See README for instructions.
+
+IAM_MANAGEMENT_ACCOUNT="111111111111"
+ORG_NAME=""
+
+aws-clean() {
+  for i in $(env | grep '^AWS' | awk -F= '{print $1}'); do unset $i; done
+}
+
+help-message() {
+  echo -e "Assuming AWS Roles"
+  echo "Usage:   assume-role <account> [dev | prod | qa] <role> [admin | read-only]"
+  echo "Example: assume-role prod admin"
+  echo ""
+  echo "AWS Accounts"
+  echo -e "\tdev       999999999999"
+  echo -e "\tops       888888888888"
+  echo -e "\tprod      777777777777"
+}
+
+export-creds() {
+  aws_access_key_id=$(echo -e ${RESPONSE} | jq '.Credentials.AccessKeyId' | sed 's/\"//g')
+  aws_role_arn=$(echo -e ${RESPONSE} | jq '.AssumedRoleUser.Arn' | sed 's/\"//g')
+  aws_role_expires=$(echo -e ${RESPONSE} | jq '.Credentials.Expiration' | sed 's/\"//g')
+  aws_secret_access_key=$(echo -e ${RESPONSE} | jq '.Credentials.SecretAccessKey' | sed 's/\"//g')
+  aws_session_token=$(echo -e ${RESPONSE} | jq '.Credentials.SessionToken' | sed 's/\"//g')
+  profile=${1}
+
+  export AWS_ACCESS_KEY_ID=$aws_access_key_id
+  export AWS_ROLE_ARN=$aws_role_arn
+  export AWS_ROLE_EXPIRES=$aws_role_expires
+  export AWS_SECRET_ACCESS_KEY=$aws_secret_access_key
+  export AWS_SESSION_TOKEN=$aws_session_token
+
+  aws configure set aws_access_key_id $aws_access_key_id --profile $profile
+  aws configure set aws_secret_access_key $aws_secret_access_key --profile $profile
+  aws configure set aws_session_token $aws_session_token --profile $profile
+  aws configure set expiration $aws_role_expires --profile $profile
+
+  echo "Current role ARN: $aws_role_arn"
+}
+
+assume-the-role() {
+  response=$(aws sts get-caller-identity --output json)
+  account_name=${1}
+  role=${2}
+  account=${3}
+  user=$(echo -e ${response} | jq '.Arn' | sed "s/arn:aws:iam::${IAM_MANAGEMENT_ACCOUNT}:user\/users\///g" | sed 's/\"//g')
+
+  printf "MFA Code: "
+  read mfa
+
+  if [[ "$account_name" == "ops" ]]; then
+    RESPONSE=$(aws sts get-session-token \
+      --serial-number arn:aws:iam::${IAM_MANAGEMENT_ACCOUNT}:mfa/${user} \
+      --token-code ${mfa} \
+      --output json)
+  else
+    RESPONSE=$(aws sts assume-role --role-arn arn:aws:iam::${account}:role/${role} \
+      --role-session-name ${user} \
+      --serial-number arn:aws:iam::${IAM_MANAGEMENT_ACCOUNT}:mfa/${user} \
+      --token-code ${mfa} \
+      --output json)
+  fi
+
+  if [[ $? -eq 0 ]]; then
+    export AWS_ROLE_NAME=${account_name}-${role}
+    export-creds $account_name
+  else
+    echo "There has been an error. Exit code: $?"
+    return
+  fi
+}
+
+assume-role() {
+  if [[ "${1}" == "clean" ]]; then
+    aws-clean
+    return
+  elif  [[ "$#" -eq 2 ]]; then
+    aws-clean
+    account_name=${1}
+    role=${2}
+
+    case ${account_name} in
+      dev)
+        assume-the-role ${ORG_NAME}-dev ${role} 999999999999
+        ;;
+      ops)
+        assume-the-role ${ORG_NAME}-shared-services ${role} 888888888888
+        ;;
+      prod)
+        assume-the-role ${ORG_NAME}-prod ${role} 777777777777
+        ;;
+      --help|-h|help|**********)
+        help-message
+        ;;
+    esac
+  else
+    help-message
+  fi
+}
